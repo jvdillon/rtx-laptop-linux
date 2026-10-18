@@ -21,14 +21,16 @@
 #     PM (0x00) was considered but not boot-tested because it sacrifices D3cold.
 #   - Nonblocking open is disabled until NVIDIA fixes the nv_open_q CPU spin.
 #   - NVIDIA modules stay out of initramfs until hibernate restore is reliable.
-#   - NVIDIA's system-sleep services stay disabled because this SBIOS produces
-#     ACPI D-notifier failures on suspend/resume.
+#   - Legacy NVIDIA system-sleep services stay disabled where installed. Current
+#     drivers ship none and suspend through kernel notifiers instead.
 #   - nvidia-powerd stays masked because this SBIOS does not expose NVPCF.
+#   - thermald runs without --adaptive, and a oneshot service pins the CPU
+#     package power caps. Adaptive mode applied the SBIOS policy while NVIDIA
+#     logged PRH thermal-limit failures, and left the CPU clamped at 400 MHz.
 #
 # Fine runtime PM (0x02) remains the preferred policy because it preserves
 # D3cold. When the remaining bugs are fixed, remove the other temporary overrides
-# and initramfs exclusion, retest the official sleep services, and unmask powerd
-# only if the BIOS exposes NVPCF.
+# and initramfs exclusion, and unmask powerd only if the BIOS exposes NVPCF.
 #
 # Run with: sudo ./setup.sh
 
@@ -223,20 +225,33 @@ status desktop "NVIDIA excluded from automatic GStreamer codec/HIP probing"
 # patching Chrome desktop files directly; package upgrades replaced the patches,
 # and alternate PWA launchers bypassed them. These defaults control rendering;
 # they do not stop Chrome from probing NVIDIA through another vendor API.
-if ! grep -q '^# RTX laptop desktop policy$' /etc/environment 2>/dev/null; then
-    cat >> /etc/environment << 'EOF'
+#
+# Rewrite one marked block. Remove every managed key from the rest of the file,
+# including __EGL_VENDOR_LIBRARY_FILENAMES (see the snap note above) and
+# headers and comments left by older revisions.
+ENV_BEGIN='# BEGIN rtx-laptop-linux desktop policy'
+ENV_END='# END rtx-laptop-linux desktop policy'
+touch /etc/environment
+awk -v begin="$ENV_BEGIN" -v end="$ENV_END" '
+    $0 == begin { skip = 1; next }
+    $0 == end { skip = 0; next }
+    skip { next }
+    /^(__NV_PRIME_RENDER_OFFLOAD|__GLX_VENDOR_LIBRARY_NAME|__EGL_VENDOR_LIBRARY_FILENAMES)=/ { next }
+    /^# (RTX laptop desktop policy|Force Mesa for GLX \+ PRIME|Do NOT add __EGL_VENDOR_LIBRARY_FILENAMES)/ { next }
+    { print }
+' /etc/environment | cat -s > /etc/environment.rtx-laptop
+sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' /etc/environment.rtx-laptop
+cat >> /etc/environment.rtx-laptop << EOF
 
-# RTX laptop desktop policy
+$ENV_BEGIN
+# Mesa renders GLX and PRIME. EGL is handled by the dpkg diversion; never pin
+# __EGL_VENDOR_LIBRARY_FILENAMES here because it breaks confined snaps.
+__NV_PRIME_RENDER_OFFLOAD=0
+__GLX_VENDOR_LIBRARY_NAME=mesa
+$ENV_END
 EOF
-fi
-for setting in '__NV_PRIME_RENDER_OFFLOAD=0' '__GLX_VENDOR_LIBRARY_NAME=mesa'; do
-    key=${setting%%=*}
-    if grep -q "^${key}=" /etc/environment 2>/dev/null; then
-        sed -i "s|^${key}=.*|${setting}|" /etc/environment
-    else
-        echo "$setting" >> /etc/environment
-    fi
-done
+chmod --reference=/etc/environment /etc/environment.rtx-laptop
+mv /etc/environment.rtx-laptop /etc/environment
 status desktop "Mesa selected for GLX and PRIME"
 
 # DRM: modeset=0 was insufficient. nvidia_drm still loaded, created
@@ -363,16 +378,90 @@ status services "nvidia-persistenced disabled"
 systemctl mask --now nvidia-powerd
 status services "nvidia-powerd masked until SBIOS provides NVPCF"
 
-# NVIDIA's official sleep services touched the same ACPI path that logged
-# D-notifier failures on this laptop. The dGPU drives no display and its modules
-# are excluded from the initramfs below, so disable the services for now.
+# CPU package power caps. On 2026-10-17, after 23 days of uptime, all 16 cores
+# sat at 400 MHz at 60 C. turbostat showed PL2 as the active limit reason.
+# thermald --adaptive applies the SBIOS DPTF policy (INTC1042 data_vault) to
+# intel-rapl-mmio: PL1 fell 26W -> 13W -> 19W, PL2 stayed 0W, and manual writes
+# were overwritten within a minute. The NVIDIA driver logged "PRH failed to
+# update thermal limit" 3315 times that boot. It is the GPU side of the same
+# CPU/GPU budget exchange, so the policy never received its all-clear.
 #
-# Preferred post-fix state: re-enable these services after NVIDIA/LG fixes the
-# suspend path, then retest s2idle and hibernate before keeping them enabled.
+# With thermald stopped, 28W/64W held and a 10M-iteration Python loop dropped
+# from 3.77s to 0.32s. A 45W PL1 reached 96 C under benchmark load, so PL1 uses
+# Intel's 28W base power for the Core Ultra 7 255H. A 55s trial of thermald
+# without --adaptive left 28W/64W untouched, so thermald keeps its thermal
+# zone control.
+#
+# Preferred post-fix state: once NVIDIA fixes PRH, remove the drop-in and the
+# caps service and retest adaptive mode under GPU load.
+#
+# Hosts without thermald or an intel-rapl-mmio package zone skip this section.
+CPU_PL1_UW=28000000
+CPU_PL2_UW=64000000
+
+HAS_RAPL_MMIO=
+for zone in /sys/class/powercap/intel-rapl-mmio:*; do
+    [[ -r $zone/name && $(<"$zone/name") == package-0 ]] && HAS_RAPL_MMIO=1
+done
+if [[ $(systemctl show --property=LoadState --value thermald.service) != loaded ]]; then
+    status power "thermald not installed; CPU power-cap workaround skipped"
+elif [[ -z $HAS_RAPL_MMIO ]]; then
+    status power "no intel-rapl-mmio package zone; CPU power-cap workaround skipped"
+else
+    mkdir -p /etc/systemd/system/thermald.service.d
+    cat > /etc/systemd/system/thermald.service.d/no-adaptive.conf << 'EOF'
+# Adaptive mode clamps the CPU at 400 MHz while NVIDIA PRH updates fail.
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/thermald --systemd --dbus-enable
+EOF
+
+    cat > /usr/local/sbin/rtx-laptop-cpu-power-caps << EOF
+#!/bin/sh
+# Pin intel-rapl-mmio package caps. Firmware resets them at boot and may on resume.
+set -eu
+found=
+for zone in /sys/class/powercap/intel-rapl-mmio:*; do
+    [ "\$(cat "\$zone/name")" = package-0 ] || continue
+    echo $CPU_PL1_UW > "\$zone/constraint_0_power_limit_uw"
+    echo $CPU_PL2_UW > "\$zone/constraint_1_power_limit_uw"
+    found=1
+done
+[ -n "\$found" ] || { echo "no intel-rapl-mmio package zone" >&2; exit 1; }
+EOF
+    chmod 755 /usr/local/sbin/rtx-laptop-cpu-power-caps
+
+    cat > /etc/systemd/system/rtx-laptop-cpu-power-caps.service << 'EOF'
+[Unit]
+Description=Pin CPU package power caps (thermald adaptive/NVIDIA PRH workaround)
+After=thermald.service suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rtx-laptop-cpu-power-caps
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable thermald.service rtx-laptop-cpu-power-caps.service
+    systemctl restart thermald.service
+    systemctl start rtx-laptop-cpu-power-caps.service
+    status power "thermald non-adaptive; CPU caps PL1=$((CPU_PL1_UW / 1000000))W PL2=$((CPU_PL2_UW / 1000000))W"
+fi
+
+# Older drivers shipped nvidia-suspend/hibernate/resume services. They touched
+# the same ACPI path that logged D-notifier failures on this laptop, so disable
+# them wherever an older driver installed them. Current drivers (615.x) ship
+# none. The packaged NVreg_UseKernelSuspendNotifiers=1 runs the driver's
+# suspend path from kernel PM notifiers, and its nvidia-suspend-nofreeze.conf
+# drop-ins adjust systemd-suspend. That path stays in effect: suspend works
+# with it, so no override is applied.
 for unit in nvidia-suspend.service nvidia-hibernate.service nvidia-resume.service; do
     disable_unit_if_present "$unit"
 done
-status services "NVIDIA suspend/hibernate/resume services disabled"
+status services "legacy NVIDIA sleep services disabled where installed"
 
 # ------------------------------------------------------------------------------
 # Initramfs policy
@@ -400,7 +489,7 @@ status initramfs "detected $INITRAMFS_BACKEND"
 
 if [[ $INITRAMFS_BACKEND == dracut ]]; then
     mkdir -p /etc/dracut.conf.d
-    echo 'omit_drivers+=" nvidia nvidia-drm nvidia-modeset nvidia-uvm "' \
+    echo 'omit_drivers+=" nvidia nvidia-drm nvidia-modeset nvidia-uvm nvidia-peermem "' \
         > /etc/dracut.conf.d/nvidia-exclude.conf
     echo 'add_drivers+=" i915 "' > /etc/dracut.conf.d/i915.conf
     status initramfs "configured dracut: exclude NVIDIA, add i915"
@@ -416,7 +505,8 @@ case "$1" in prereqs) prereqs; exit 0;; esac
 # NVIDIA's package hook queues these for mkinitramfs's final module-copy pass.
 # Remove both queued names and anything an earlier pass already copied.
 if [ -n "${__MODULES_TO_ADD:-}" ] && [ -f "$__MODULES_TO_ADD" ]; then
-    sed -i '\#\(^\|/\)nvidia[^/]*$#d' "$__MODULES_TO_ADD"
+    # Exact GPU module names only; nvidia-wmi-ec-backlight is a platform driver.
+    sed -i -E '\#(^|/)nvidia(-drm|-modeset|-uvm|-peermem)?(\.ko(\.[a-z]+)?)?$#d' "$__MODULES_TO_ADD"
 fi
 if [ -n "${DESTDIR:-}" ]; then
     rm -f "${DESTDIR}"/lib/modules/*/kernel/drivers/video/nvidia* 2>/dev/null || true
@@ -455,9 +545,15 @@ After reboot, verify:
   cat /sys/bus/pci/devices/${GPU_PCI}/power/runtime_status
       expected when no NVIDIA client is open: suspended
 
-  systemctl is-enabled nvidia-powerd nvidia-persistenced \
-      nvidia-suspend nvidia-hibernate nvidia-resume
-      expected: masked, disabled, disabled, disabled, disabled
+  systemctl is-enabled nvidia-powerd nvidia-persistenced
+      expected: masked, disabled
+
+  ps -o args= -C thermald
+      expected: /usr/sbin/thermald --systemd --dbus-enable
+      (skip this and the next check if setup skipped the CPU power caps)
+
+  cat /sys/class/powercap/intel-rapl-mmio:0/constraint_{0,1}_power_limit_uw
+      expected: $CPU_PL1_UW, $CPU_PL2_UW (also after suspend/resume)
 
 Future rollback after driver/firmware fixes:
   sudo dpkg-divert --local --remove --rename \
@@ -486,6 +582,10 @@ Future rollback after driver/firmware fixes:
   sudo systemctl unmask nvidia-powerd
   sudo systemctl enable --now nvidia-powerd
       only after SBIOS exposes NVPCF
-  sudo systemctl enable nvidia-suspend nvidia-hibernate nvidia-resume
-      only after suspend and hibernate pass repeated testing
+  sudo systemctl disable rtx-laptop-cpu-power-caps
+  sudo rm /etc/systemd/system/rtx-laptop-cpu-power-caps.service \\
+      /usr/local/sbin/rtx-laptop-cpu-power-caps \\
+      /etc/systemd/system/thermald.service.d/no-adaptive.conf
+  sudo systemctl daemon-reload && sudo systemctl restart thermald
+      restores adaptive thermald; only after NVIDIA PRH failures stop
 EOF
