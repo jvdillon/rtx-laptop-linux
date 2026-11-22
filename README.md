@@ -80,6 +80,15 @@ in the file. **Never** set `__EGL_VENDOR_LIBRARY_FILENAMES` there: it leaks a
 host path into confined snaps, and they `SIGABRT` (observed with
 `firmware-updater`). Setup deletes it if it is present.
 
+### 2a. Install the Intel VA-API driver
+
+With NVIDIA hidden, browser video decode runs on Intel, which needs the iHD
+VA-API driver. Ubuntu does not install it, so setup installs
+`intel-media-va-driver-non-free` and `vainfo`. Without it, Chrome loads
+`libva`, finds no driver, and decodes on the CPU: a 1080p60 H.264 clip used
+106% of a core, versus 36% with the driver (Chrome then reports
+`VaapiVideoDecoder`). Restart Chrome after installing.
+
 ### 3. Block `nvidia_drm`
 
 `modeset=0` was not enough. `nvidia_drm` still created `/dev/dri/card0`, and
@@ -234,6 +243,9 @@ cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status
 
 # no output
 lsmod | grep '^nvidia_drm'
+
+# lists "Intel iHD driver" and H.264/HEVC/VP9/AV1 VAEntrypointVLD
+vainfo
 
 # no "--adaptive"
 ps -o args= -C thermald

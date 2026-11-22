@@ -254,6 +254,28 @@ chmod --reference=/etc/environment /etc/environment.rtx-laptop
 mv /etc/environment.rtx-laptop /etc/environment
 status desktop "Mesa selected for GLX and PRIME"
 
+# Intel VA-API: with NVIDIA hidden, Chrome's hardware video decode goes through
+# Intel, which needs the iHD driver. Ubuntu does not install it by default. On
+# 2026-11-22 Chrome loaded libva but found no driver and decoded on the CPU: a
+# 1080p60 H.264 clip used 106% of a core, versus 36% with iHD (Chrome reported
+# VaapiVideoDecoder). Verify with vainfo; restart Chrome after installing.
+apt-get install -y intel-media-va-driver-non-free vainfo
+# Verify decode on the Intel render node; DRM mode needs no display session.
+VA_NODE=
+for node in /dev/dri/renderD*; do
+    [[ $(basename "$(readlink -f "/sys/class/drm/${node##*/}/device/driver")") == i915 ]] || continue
+    VA_INFO=$(vainfo --display drm --device "$node" 2>&1 || true)
+    if grep -q 'Intel iHD driver' <<< "$VA_INFO" &&
+        grep -q 'VAProfileH264High.*VAEntrypointVLD' <<< "$VA_INFO"; then
+        VA_NODE=$node
+    fi
+done
+if [[ -z $VA_NODE ]]; then
+    echo "VA-API check failed: no Intel iHD H.264 decode on any render node." >&2
+    exit 1
+fi
+status desktop "Intel VA-API verified: iHD H.264 decode on $VA_NODE"
+
 # DRM: modeset=0 was insufficient. nvidia_drm still loaded, created
 # /dev/dri/card0, and let GNOME hold the dGPU open. This laptop has no connector
 # wired to NVIDIA, and CUDA does not need nvidia_drm, so block the module.
@@ -547,6 +569,9 @@ After reboot, verify:
 
   systemctl is-enabled nvidia-powerd nvidia-persistenced
       expected: masked, disabled
+
+  vainfo
+      expected: "Intel iHD driver" and H.264/HEVC/VP9/AV1 VAEntrypointVLD
 
   ps -o args= -C thermald
       expected: /usr/sbin/thermald --systemd --dbus-enable
