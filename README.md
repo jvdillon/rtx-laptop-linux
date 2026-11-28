@@ -20,8 +20,8 @@ of the box. The GPU never enters deep sleep (D3cold) because:
    discover the NVIDIA driver and open the GPU, and so does GNOME's DRM probing.
 2. **The NVIDIA driver has bugs.** CPU spin, GSP resume crashes, hibernate
    restore failures and firmware power-limit failures all need workarounds.
-3. **Services hold the GPU open.** `nvidia-persistenced`, `nvidia-powerd` and
-   `nvidia-settings` all do.
+3. **Services hold the GPU open.** `nvidia-powerd` and `nvidia-settings` both
+   do.
 4. **TLP overrides runtime PM.** Its default `RUNTIME_PM_ON_AC=on` keeps
    devices awake on AC.
 
@@ -133,9 +133,9 @@ and the udev rule already covers their job.
 
 | Unit | State | Why |
 |---|---|---|
-| `nvidia-persistenced` | disabled | Keeps the driver initialized, which prevents D3cold. Costs about 1s on the first CUDA call |
+| `nvidia-persistenced` | as packaged | Its udev rule starts it even when disabled. With fine runtime PM it does not block D3cold (driver 620.70: GPU suspended while it held `/dev/nvidia0`) |
 | `nvidia-powerd` | masked | See below |
-| `nvidia-suspend`/`-hibernate`/`-resume` | disabled where installed | Older drivers only. Driver 615.x ships none and suspends through `NVreg_UseKernelSuspendNotifiers=1` |
+| `nvidia-suspend`/`-hibernate`/`-resume` | disabled where installed | Older drivers only. Drivers 615.x and 620.x ship none and suspend through `NVreg_UseKernelSuspendNotifiers=1` |
 | `nvidia-settings` autostart | hidden | Holds `/dev/nvidia*` open after login |
 
 **`nvidia-powerd` (Dynamic Boost)** needs the SBIOS to expose the **NVPCF**

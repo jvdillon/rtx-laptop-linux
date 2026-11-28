@@ -385,10 +385,11 @@ rmdir /etc/systemd/system/nvidia-resume.service.d 2>/dev/null || true
 systemctl daemon-reload
 status services "obsolete custom wake/runtime-PM services removed"
 
-# Persistence keeps the NVIDIA driver initialized between clients and prevents
-# D3cold. We prefer a cold-start delay on the first CUDA call over constant draw.
-disable_unit_if_present nvidia-persistenced.service
-status services "nvidia-persistenced disabled"
+# nvidia-persistenced is left as packaged. Its udev rule
+# (/usr/lib/udev/rules.d/60-nvidia-persistenced.rules) starts it at boot even
+# when the unit is disabled, so disabling it had no effect. With fine runtime PM
+# (0x02) it does not block D3cold: on driver 620.70 the GPU stayed suspended
+# while persistenced held /dev/nvidia0 (44.7 s active in 52 min of uptime).
 
 # Dynamic Boost requires the SBIOS NVPCF interface. This LG firmware does not
 # expose it and asks the daemon to disable Dynamic Boost. Leaving powerd active
@@ -475,8 +476,8 @@ fi
 
 # Older drivers shipped nvidia-suspend/hibernate/resume services. They touched
 # the same ACPI path that logged D-notifier failures on this laptop, so disable
-# them wherever an older driver installed them. Current drivers (615.x) ship
-# none. The packaged NVreg_UseKernelSuspendNotifiers=1 runs the driver's
+# them wherever an older driver installed them. Current drivers (615.x, 620.x)
+# ship none. The packaged NVreg_UseKernelSuspendNotifiers=1 runs the driver's
 # suspend path from kernel PM notifiers, and its nvidia-suspend-nofreeze.conf
 # drop-ins adjust systemd-suspend. That path stays in effect: suspend works
 # with it, so no override is applied.
@@ -567,8 +568,8 @@ After reboot, verify:
   cat /sys/bus/pci/devices/${GPU_PCI}/power/runtime_status
       expected when no NVIDIA client is open: suspended
 
-  systemctl is-enabled nvidia-powerd nvidia-persistenced
-      expected: masked, disabled
+  systemctl is-enabled nvidia-powerd
+      expected: masked
 
   vainfo
       expected: "Intel iHD driver" and H.264/HEVC/VP9/AV1 VAEntrypointVLD
